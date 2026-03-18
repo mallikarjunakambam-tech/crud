@@ -412,6 +412,7 @@
     class:open={$sidePanelStore.open}
     use:clickOutside={autoCloseSidePanel ? sidePanelStore.actions.close : null}
     class:builder={$builderStore.inBuilder}
+    class={"size--" + ($sidePanelStore.size || "small")}
   >
     <div class="side-panel-header">
       <Icon
@@ -544,10 +545,25 @@
     overflow-x: hidden;
     transition: transform 130ms ease-out;
     position: absolute;
-    width: 400px;
+    /* default width matches modal medium */
+    width: 600px;
     right: 0;
     transform: translateX(100%);
     height: 100%;
+  }
+  /* Side panel size variants */
+  #side-panel-container.size--small {
+    width: 400px;
+  }
+  #side-panel-container.size--medium {
+    width: 500px;
+  }
+  #side-panel-container.size--large {
+    width: 625px;
+  }
+  #side-panel-container.size--fullscreen {
+    width: calc(100vw - 40px);
+    max-width: calc(100vw - 40px);
   }
   #side-panel-container.builder {
     transform: translateX(0);
@@ -593,6 +609,9 @@
     align-self: center;
     flex: 1;
   }
+  .main.size--max {
+    padding: 0;
+  }
   .main:not(.size--max):has(.screenslot-dom > .component > .grid) {
     padding: calc(32px - var(--grid-spacing) * 2px);
   }
@@ -615,11 +634,7 @@
   .size--max {
     width: 100%;
   }
-  .main.size--max {
-    padding: 0;
-  }
-
-  /*  Nav components */
+  /* Note: size variants are defined earlier; keep those as the source of width values. */
   .nav-toggle {
     display: flex;
     align-items: center;
