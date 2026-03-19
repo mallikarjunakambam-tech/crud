@@ -82,9 +82,9 @@
         await auth.getSelf()
       }
       onDuplicateSuccess()
-      notifications.success("App duplicated successfully")
-    } catch (error) {
-      notifications.error(getErrorMessage(error) || "Error duplicating app")
+      notifications.success("Workspace duplicated successfully")
+    } catch (err) {
+      notifications.error("Error duplicating workspace")
       duplicating = false
     }
   }
@@ -114,7 +114,7 @@
 </script>
 
 <ModalContent
-  title={"Duplicate App"}
+  title={"Duplicate Workspace"}
   onConfirm={async () => {
     validation.check({
       ...$values,
