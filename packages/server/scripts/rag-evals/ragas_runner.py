@@ -1,62 +1,40 @@
 #!/usr/bin/env python3
+import asyncio
 import json
 import math
+import os
 import sys
 from typing import Any, Dict, List, Tuple
 
-
-def _import_deps():
-    try:
-        from datasets import Dataset  # type: ignore
-        from ragas import evaluate  # type: ignore
-        from ragas.metrics import (  # type: ignore
-            answer_correctness,
-            answer_relevancy,
-            context_precision,
-            context_recall,
-            faithfulness,
-        )
-    except Exception as err:
-        raise RuntimeError(
-            "Missing Python deps for RAGAS. Install with: "
-            "pip install ragas datasets openai"
-        ) from err
-
-    return {
-        "Dataset": Dataset,
-        "evaluate": evaluate,
-        "metrics": {
-            "answer_correctness": answer_correctness,
-            "answer_relevancy": answer_relevancy,
-            "context_precision": context_precision,
-            "context_recall": context_recall,
-            "faithfulness": faithfulness,
-        },
-    }
+METRIC_NAMES = [
+    "factual_correctness",
+    "response_relevancy",
+    "context_precision",
+    "context_recall",
+    "faithfulness",
+]
+DEFAULT_LLM_MODEL = "gpt-4o-mini"
+DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 
 
 def _safe_float(value: Any) -> float:
     try:
-        parsed = float(value)
+        number = float(value)
     except Exception:
         return float("nan")
-    if math.isfinite(parsed):
-        return parsed
-    return float("nan")
+    return number if math.isfinite(number) else float("nan")
 
 
 def _mean(values: List[float]) -> float:
-    valid = [v for v in values if math.isfinite(v)]
-    if not valid:
+    finite_values = [value for value in values if math.isfinite(value)]
+    if not finite_values:
         return float("nan")
-    return sum(valid) / len(valid)
+    return sum(finite_values) / len(finite_values)
 
 
 def _to_json_safe(value: Any) -> Any:
     if isinstance(value, float):
-        if math.isfinite(value):
-            return value
-        return None
+        return value if math.isfinite(value) else None
     if isinstance(value, dict):
         return {str(k): _to_json_safe(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -71,75 +49,113 @@ def _to_json_safe(value: Any) -> Any:
     return value
 
 
-def _to_rows(samples: List[Dict[str, Any]], schema: str) -> Dict[str, List[Any]]:
-    if schema == "legacy":
-        return {
-            "question": [row["question"] for row in samples],
-            "answer": [row["answer"] for row in samples],
-            "contexts": [row.get("contexts", []) for row in samples],
-            "ground_truth": [row.get("reference", "") or "" for row in samples],
-            "case_id": [row.get("caseId", "") for row in samples],
-        }
-    return {
-        "user_input": [row["question"] for row in samples],
-        "response": [row["answer"] for row in samples],
-        "retrieved_contexts": [row.get("contexts", []) for row in samples],
-        "reference": [row.get("reference", "") or "" for row in samples],
-        "case_id": [row.get("caseId", "") for row in samples],
+def _load_ragas() -> Tuple[List[Tuple[str, Any]], Dict[str, str]]:
+    try:
+        from langchain_openai import OpenAIEmbeddings  # type: ignore
+        from openai import AsyncOpenAI  # type: ignore
+        from ragas import __version__ as ragas_version  # type: ignore
+        from ragas.llms import llm_factory  # type: ignore
+        from ragas.metrics import (  # type: ignore
+            ContextPrecision,
+            ContextRecall,
+            FactualCorrectness,
+            Faithfulness,
+            AnswerRelevancy,
+        )
+    except Exception as err:
+        raise RuntimeError(
+            "Missing Python deps for RAGAS. Install with: pip install ragas datasets openai"
+        ) from err
+
+    llm_model = os.getenv("RAGAS_EVAL_LLM_MODEL", DEFAULT_LLM_MODEL)
+    embedding_model = os.getenv("RAGAS_EVAL_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+
+    client = AsyncOpenAI(
+        api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"),
+    )
+    llm = llm_factory(llm_model, client=client)
+    # Response relevancy expects embed_query/embed_documents methods.
+    response_relevancy_embeddings = OpenAIEmbeddings(
+        model=embedding_model,
+        api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE"),
+    )
+
+    metrics: List[Tuple[str, Any]] = [
+        (
+            "factual_correctness",
+            FactualCorrectness(name="factual_correctness", llm=llm),
+        ),
+        (
+            "response_relevancy",
+            AnswerRelevancy(
+                name="response_relevancy",
+                llm=llm,
+                embeddings=response_relevancy_embeddings,
+            ),
+        ),
+        ("context_precision", ContextPrecision(llm=llm)),
+        ("context_recall", ContextRecall(name="context_recall", llm=llm)),
+        ("faithfulness", Faithfulness(name="faithfulness", llm=llm)),
+    ]
+
+    meta = {
+        "ragasVersion": str(ragas_version),
+        "llmModel": llm_model,
+        "embeddingModel": embedding_model,
+        "sampleClass": "SingleTurnSample",
+        "datasetClass": "EvaluationDataset",
     }
+    return metrics, meta
 
 
-def _evaluate(
-    evaluate: Any, Dataset: Any, metrics: Dict[str, Any], rows: Dict[str, List[Any]]
-) -> Tuple[Dict[str, float], List[Dict[str, Any]], Dict[str, Any]]:
-    metric_list = [
-        metrics["answer_correctness"],
-        metrics["answer_relevancy"],
-        metrics["context_precision"],
-        metrics["context_recall"],
-        metrics["faithfulness"],
-    ]
+def _build_single_turn_sample(sample: Dict[str, Any]) -> Any:
+    from ragas import SingleTurnSample  # type: ignore
 
-    dataset = Dataset.from_dict(rows)
-    result = evaluate(dataset=dataset, metrics=metric_list)
+    return SingleTurnSample(
+        user_input=sample.get("question", "") or "",
+        response=sample.get("answer", "") or "",
+        retrieved_contexts=sample.get("contexts", []) or [],
+        reference=sample.get("reference", "") or "",
+    )
 
-    pandas_rows: List[Dict[str, Any]] = []
-    if hasattr(result, "to_pandas"):
-        try:
-            frame = result.to_pandas()
-            pandas_rows = frame.to_dict(orient="records")
-        except Exception:
-            pandas_rows = []
 
-    aggregates: Dict[str, float] = {}
-    metric_names = [
-        "answer_correctness",
-        "answer_relevancy",
-        "context_precision",
-        "context_recall",
-        "faithfulness",
-    ]
+def _score_metric(metric: Any, sample: Any) -> float:
+    return _safe_float(asyncio.run(metric.single_turn_ascore(sample)))
 
-    if pandas_rows:
-        for metric_name in metric_names:
-            values = [_safe_float(row.get(metric_name)) for row in pandas_rows]
-            metric_mean = _mean(values)
-            if math.isfinite(metric_mean):
-                aggregates[metric_name] = metric_mean
 
-    if not aggregates:
-        maybe_dict = {}
-        if isinstance(result, dict):
-            maybe_dict = result
-        elif hasattr(result, "__dict__"):
-            maybe_dict = dict(getattr(result, "__dict__", {}))
+def _score_cases(
+    eval_samples: List[Any], case_ids: List[str], metric_items: List[Tuple[str, Any]]
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    by_case: List[Dict[str, Any]] = []
+    metric_errors: Dict[str, str] = {}
 
-        for metric_name in metric_names:
-            value = _safe_float(maybe_dict.get(metric_name))
-            if math.isfinite(value):
-                aggregates[metric_name] = value
+    for index, single_turn_sample in enumerate(eval_samples):
+        row: Dict[str, Any] = {"case_id": case_ids[index]}
+        for metric_name, metric in metric_items:
+            try:
+                score = _score_metric(metric, single_turn_sample)
+                row[metric_name] = score if math.isfinite(score) else None
+            except Exception as err:
+                row[metric_name] = None
+                if metric_name not in metric_errors:
+                    metric_errors[metric_name] = str(err)
+        by_case.append(row)
 
-    return aggregates, pandas_rows, {"repr": repr(result)}
+    return by_case, metric_errors
+
+
+def _compute_aggregate(
+    by_case: List[Dict[str, Any]], metric_names: List[str]
+) -> Dict[str, float]:
+    aggregate: Dict[str, float] = {}
+    for metric_name in metric_names:
+        values = [_safe_float(row.get(metric_name)) for row in by_case]
+        metric_mean = _mean(values)
+        if math.isfinite(metric_mean):
+            aggregate[metric_name] = metric_mean
+    return aggregate
 
 
 def main():
@@ -149,44 +165,42 @@ def main():
     input_path = sys.argv[1]
     output_path = sys.argv[2]
 
-    with open(input_path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
+    with open(input_path, "r", encoding="utf-8") as input_file:
+        payload = json.load(input_file)
 
     samples = payload.get("samples")
     if not isinstance(samples, list) or len(samples) == 0:
         raise RuntimeError("Input payload must include non-empty 'samples' array")
 
-    deps = _import_deps()
-    Dataset = deps["Dataset"]
-    evaluate = deps["evaluate"]
-    metrics = deps["metrics"]
+    from ragas import EvaluationDataset  # type: ignore
 
-    errors = []
-    for schema in ["legacy", "modern"]:
-        try:
-            rows = _to_rows(samples, schema)
-            aggregates, by_case, raw = _evaluate(evaluate, Dataset, metrics, rows)
-            if aggregates:
-                with open(output_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        _to_json_safe(
-                            {
-                            "schema": schema,
-                            "aggregate": aggregates,
-                            "byCase": by_case,
-                            "raw": raw,
-                            }
-                        ),
-                        f,
-                        indent=2,
-                        allow_nan=False,
-                    )
-                return
-            errors.append(f"Schema '{schema}' returned no aggregates")
-        except Exception as err:
-            errors.append(f"Schema '{schema}' failed: {err}")
+    metrics, meta = _load_ragas()
+    eval_samples = [_build_single_turn_sample(sample) for sample in samples]
+    case_ids = [str(sample.get("caseId", "") or "") for sample in samples]
+    eval_dataset = EvaluationDataset(samples=eval_samples)
+    by_case, metric_errors = _score_cases(eval_dataset.samples, case_ids, metrics)
+    aggregate = _compute_aggregate(by_case, METRIC_NAMES)
 
-    raise RuntimeError("RAGAS evaluation failed. " + " | ".join(errors))
+    if not aggregate:
+        if metric_errors:
+            details = "; ".join(
+                f"{name}: {message}" for name, message in sorted(metric_errors.items())
+            )
+            raise RuntimeError(
+                f"RAGAS evaluation returned no aggregate metrics. Metric errors: {details}"
+            )
+        raise RuntimeError("RAGAS evaluation returned no aggregate metrics")
+
+    output = {
+        "schema": "modern",
+        "aggregate": aggregate,
+        "byCase": by_case,
+        "diagnostics": {"metricErrors": metric_errors},
+        "raw": {"meta": meta},
+    }
+
+    with open(output_path, "w", encoding="utf-8") as output_file:
+        json.dump(_to_json_safe(output), output_file, indent=2, allow_nan=False)
 
 
 if __name__ == "__main__":

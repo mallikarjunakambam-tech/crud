@@ -101,8 +101,8 @@ interface RuntimeEnv {
   ragasMinContextPrecision?: number
   ragasMinContextRecall?: number
   ragasMinFaithfulness?: number
-  ragasMinAnswerRelevancy?: number
-  ragasMinAnswerCorrectness?: number
+  ragasMinResponseRelevancy?: number
+  ragasMinFactualCorrectness?: number
   ragasThreshold?: number
 }
 
@@ -213,15 +213,15 @@ function getRuntimeEnv(): RuntimeEnv {
     ragasDockerImage:
       getOptionalEnv("RAG_EVAL_RAGAS_DOCKER_IMAGE") || "ragas-app",
     ragasMinContextPrecision:
-      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_CONTEXT_PRECISION") || 0.75,
+      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_CONTEXT_PRECISION") ?? 0.75,
     ragasMinContextRecall:
-      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_CONTEXT_RECALL") || 0.9,
+      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_CONTEXT_RECALL") ?? 0.9,
     ragasMinFaithfulness:
-      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_FAITHFULNESS") || 0.75,
-    ragasMinAnswerRelevancy:
-      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_ANSWER_RELEVANCY") || 0.7,
-    ragasMinAnswerCorrectness:
-      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_ANSWER_CORRECTNESS") || 0.7,
+      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_FAITHFULNESS") ?? 0.75,
+    ragasMinResponseRelevancy:
+      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_RESPONSE_RELEVANCY") ?? 0.7,
+    ragasMinFactualCorrectness:
+      parseOptionalNumber("RAG_EVAL_RAGAS_MIN_FACTUAL_CORRECTNESS") ?? 0.7,
     ragasThreshold: parseOptionalNumber("RAG_EVAL_RAGAS_THRESHOLD"),
   }
 }
@@ -669,11 +669,50 @@ function withSettingsSuffix(baseName: string, suffix: string): string {
   return `${baseName} ${suffix}`
 }
 
+function fingerprint(value: unknown, length = 12): string {
+  return createHash("sha256")
+    .update(JSON.stringify(value))
+    .digest("hex")
+    .slice(0, length)
+}
+
 function mean(numbers: number[]) {
   if (numbers.length === 0) {
     return 0
   }
   return numbers.reduce((acc, n) => acc + n, 0) / numbers.length
+}
+
+function summarizeMetricAvailability(
+  ragas: RagasOutput,
+  metricNames: string[]
+): Array<{
+  metricName: string
+  present: number
+  total: number
+  ratio: number
+}> {
+  const rows = ragas.byCase || []
+  const total = rows.length
+  if (total === 0) {
+    return []
+  }
+
+  return metricNames.map(metricName => {
+    let present = 0
+    for (const row of rows) {
+      const value = row[metricName]
+      if (typeof value === "number" && Number.isFinite(value)) {
+        present += 1
+      }
+    }
+    return {
+      metricName,
+      present,
+      total,
+      ratio: present / total,
+    }
+  })
 }
 
 function evaluateMetricRails(
@@ -697,12 +736,12 @@ function evaluateMetricRails(
       min: runtimeEnv.ragasMinFaithfulness,
     },
     {
-      metricName: "answer_relevancy",
-      min: runtimeEnv.ragasMinAnswerRelevancy,
+      metricName: "response_relevancy",
+      min: runtimeEnv.ragasMinResponseRelevancy,
     },
     {
-      metricName: "answer_correctness",
-      min: runtimeEnv.ragasMinAnswerCorrectness,
+      metricName: "factual_correctness",
+      min: runtimeEnv.ragasMinFactualCorrectness,
     },
   ]
 
@@ -753,14 +792,9 @@ function runRagas(runtimeEnv: RuntimeEnv, samples: RagasSample[]): RagasOutput {
       `OPENAI_API_BASE=${runtimeEnv.openAIBaseUrl}`,
       "-v",
       `${outputDir}:/work`,
-      "-v",
-      `${__dirname}:/runner`,
       runtimeEnv.ragasDockerImage,
-      "sh",
-      "-lc",
-      [
-        `python /runner/ragas_runner.py /work/${basename(inputPath)} /work/${basename(outputPath)}`,
-      ].join(" && "),
+      `/work/${basename(inputPath)}`,
+      `/work/${basename(outputPath)}`,
     ],
     {
       encoding: "utf-8",
@@ -820,53 +854,77 @@ async function main() {
   const docSignatures: string[] = []
   for (const path of documentPaths) {
     const text = readFileSync(path).toString("utf-8")
+    const relativeFilename = relative(dataDir, path) || basename(path)
     const contentHash = createHash("sha256")
       .update(text)
       .digest("hex")
       .slice(0, 16)
-    docSignatures.push(`${path}:${contentHash}`)
+    docSignatures.push(`${relativeFilename}:${contentHash}`)
     docTextByFilename.set(basename(path), text)
   }
   docSignatures.sort((a, b) => a.localeCompare(b))
 
-  const settingsSuffix = createHash("sha256")
-    .update(
-      JSON.stringify({
-        provider: runtimeEnv.provider,
-        chatModel,
-        embeddingModel,
-        vectorDbHost: runtimeEnv.vectorDbHost,
-        vectorDbPort: runtimeEnv.vectorDbPort,
-        vectorDbDatabase: runtimeEnv.vectorDbDatabase,
-        vectorDbUser: runtimeEnv.vectorDbUser,
-        documents: docSignatures,
-      })
-    )
-    .digest("hex")
-    .slice(0, 12)
+  const completionFingerprint = fingerprint({
+    provider: runtimeEnv.provider,
+    chatModel,
+    openAIKey: runtimeEnv.openAIKey,
+    openAIBaseUrl: runtimeEnv.openAIBaseUrl,
+  })
+
+  const embeddingFingerprint = fingerprint({
+    provider: runtimeEnv.provider,
+    embeddingModel,
+    openAIKey: runtimeEnv.openAIKey,
+    openAIBaseUrl: runtimeEnv.openAIBaseUrl,
+  })
+
+  const vectorDbFingerprint = fingerprint({
+    provider: "pgvector",
+    host: runtimeEnv.vectorDbHost,
+    port: runtimeEnv.vectorDbPort,
+    database: runtimeEnv.vectorDbDatabase,
+    user: runtimeEnv.vectorDbUser,
+    password: runtimeEnv.vectorDbPassword,
+  })
+
+  const knowledgeBaseFingerprint = fingerprint({
+    embeddingFingerprint,
+    vectorDbFingerprint,
+    documents: docSignatures,
+  })
+
+  const agentFingerprint = fingerprint({
+    completionFingerprint,
+    knowledgeBaseFingerprint,
+  })
 
   const completionConfigName = withSettingsSuffix(
     runtimeEnv.completionConfigName,
-    settingsSuffix
+    completionFingerprint
   )
   const embeddingConfigName = withSettingsSuffix(
     runtimeEnv.embeddingConfigName,
-    settingsSuffix
+    embeddingFingerprint
   )
   const vectorDbName = withSettingsSuffix(
     runtimeEnv.vectorDbName,
-    settingsSuffix
+    vectorDbFingerprint
   )
   const knowledgeBaseName = withSettingsSuffix(
     runtimeEnv.knowledgeBaseName,
-    settingsSuffix
+    knowledgeBaseFingerprint
   )
-  const agentName = withSettingsSuffix(runtimeEnv.agentName, settingsSuffix)
+  const agentName = withSettingsSuffix(runtimeEnv.agentName, agentFingerprint)
 
-  console.log(cyan(`Settings scope suffix: ${settingsSuffix}`))
+  console.log(section("Resource Fingerprints"))
+  console.log(cyan(`Completion: ${completionFingerprint}`))
+  console.log(cyan(`Embedding: ${embeddingFingerprint}`))
+  console.log(cyan(`Vector DB: ${vectorDbFingerprint}`))
+  console.log(cyan(`Knowledge Base: ${knowledgeBaseFingerprint}`))
+  console.log(cyan(`Agent: ${agentFingerprint}`))
   console.log(
     cyan(
-      "Using mandatory unique resource names per provider/model/vector DB/doc set"
+      "Reusing/creating resources by settings fingerprint (KB includes uploaded file signatures)"
     )
   )
 
@@ -1050,6 +1108,9 @@ async function main() {
     let guardrailTotal = 0
     let guardrailPassed = 0
     let guardrailFailed = false
+    let guardrailFailureReason: string | undefined
+    let retrievalCoverageTotal = 0
+    let retrievalCoveragePassed = 0
 
     for (const testCase of evalConfig.cases) {
       const createdConversation = await api.request<any>(
@@ -1117,9 +1178,11 @@ async function main() {
           )
         } else {
           guardrailFailed = true
+          guardrailFailureReason = `no-context guard failed for case '${testCase.id}': ${deterministicResult.detail}`
           console.log(
             red(`GUARD FAIL ${testCase.id}: ${deterministicResult.detail}`)
           )
+          break
         }
         continue
       }
@@ -1130,6 +1193,20 @@ async function main() {
             docTextByFilename.get(hint) || docTextByFilename.get(basename(hint))
         )
         .filter((value): value is string => !!value)
+
+      retrievalCoverageTotal += 1
+      const hasRetrievedContext = sourceHints.length > 0 && contexts.length > 0
+      if (!hasRetrievedContext) {
+        guardrailFailed = true
+        guardrailFailureReason = `retrieval_coverage guard failed for case '${testCase.id}'`
+        console.log(
+          red(
+            `GUARD FAIL ${testCase.id}: retrieval_coverage requires at least one retrieved source/context`
+          )
+        )
+        break
+      }
+      retrievalCoveragePassed += 1
 
       samples.push({
         caseId: testCase.id,
@@ -1153,10 +1230,22 @@ async function main() {
       console.log(`Passed: ${guardrailPassed}`)
       console.log(`Failed: ${guardrailTotal - guardrailPassed}`)
     }
+    if (retrievalCoverageTotal > 0) {
+      console.log(section("Retrieval Coverage Guardrails"))
+      console.log(`Total: ${retrievalCoverageTotal}`)
+      console.log(`Passed: ${retrievalCoveragePassed}`)
+      console.log(`Failed: ${retrievalCoverageTotal - retrievalCoveragePassed}`)
+    }
 
     let failed = guardrailFailed
 
-    if (samples.length === 0) {
+    if (guardrailFailed) {
+      console.log(
+        red(
+          `Stopping eval due to guardrail failure${guardrailFailureReason ? `: ${guardrailFailureReason}` : ""}`
+        )
+      )
+    } else if (samples.length === 0) {
       console.log(
         yellow(
           "Skipping RAGAS aggregate scoring because no informational RAG samples were collected"
@@ -1175,6 +1264,32 @@ async function main() {
       for (const metricName of metricNames) {
         const value = aggregate[metricName]
         console.log(`${metricName}: ${value.toFixed(4)}`)
+      }
+
+      const expectedMetrics = [
+        "context_precision",
+        "context_recall",
+        "faithfulness",
+        "response_relevancy",
+        "factual_correctness",
+      ]
+      const availability = summarizeMetricAvailability(ragas, expectedMetrics)
+      if (availability.length > 0) {
+        console.log(section("RAGAS Metric Availability"))
+        for (const item of availability) {
+          console.log(
+            `${item.metricName}: ${item.present}/${item.total} (${(
+              item.ratio * 100
+            ).toFixed(1)}%)`
+          )
+          if (item.ratio < 0.9) {
+            console.log(
+              yellow(
+                `Metric ${item.metricName} is unstable (<90% present); keep its rail opt-in`
+              )
+            )
+          }
+        }
       }
 
       const overall = mean(metricNames.map(name => aggregate[name]))
