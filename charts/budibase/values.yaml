@@ -3,7 +3,8 @@ imagePullSecrets: []
 
 podDisruptionBudget:
   # -- Whether to create a PodDisruptionBudget for the services.
-  enabled: false
+  # Recommended for production to prevent all pods being evicted simultaneously.
+  enabled: true
   # -- The minimum number of available pods for the services.
   minAvailable: 1
 
@@ -49,8 +50,9 @@ awsAlbIngress:
   # -- If you're wanting to use HTTPS, you'll need to create an ACM certificate and specify the ARN here.
   certificateArn: ""
   # -- Time in seconds ALB waits for in-flight requests during target deregistration.
-  # This allows graceful connection draining during pod rollouts.
-  deregistrationDelay: 30
+  # This allows graceful connection draining during pod rollouts. Must be greater
+  # than preStopDelaySeconds to avoid 503s during rolling updates.
+  deregistrationDelay: 60
 
 # -- Sets the tolerations for all pods created by this chart. Should not ordinarily need to be changed.
 # See <https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/> for more information
@@ -166,8 +168,9 @@ services:
   proxy:
     # @ignore (you shouldn't need to change this)
     port: 10000
-    # -- The number of proxy replicas to run.
-    replicaCount: 1
+    # -- The number of proxy replicas to run. Must be >= 2 when
+    # podDisruptionBudget is enabled, otherwise node drains will be blocked.
+    replicaCount: 2
     # @ignore (you should never need to change this)
     upstreams:
       apps: "http://app-service.{{ .Release.Namespace }}.svc.{{ .Values.services.dns }}:{{ .Values.services.apps.port }}"
@@ -176,9 +179,12 @@ services:
       couchdb: "http://{{ .Release.Name }}-svc-couchdb:{{ .Values.services.couchdb.port }}"
     # -- The time in seconds to wait before sending SIGKILL after SIGTERM.
     # Must be greater than preStopDelaySeconds to allow graceful shutdown.
-    terminationGracePeriodSeconds: 60
-    # -- Seconds to sleep before SIGTERM to allow load balancer deregistration.
-    preStopDelaySeconds: 10
+    # With a 45s preStop sleep, 90s leaves 45s for the process to handle SIGTERM.
+    terminationGracePeriodSeconds: 90
+    # -- Seconds to sleep before SIGTERM to allow ALB target deregistration.
+    # Must exceed ALB health check detection time (healthCheckInterval × unhealthyThreshold)
+    # to prevent 503s during rolling updates.
+    preStopDelaySeconds: 45
     # -- The resources to use for proxy pods. See
     # <https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/>
     # for more information on how to set these.
@@ -252,8 +258,9 @@ services:
   apps:
     # @ignore (you shouldn't need to change this)
     port: 4002
-    # -- The number of apps replicas to run.
-    replicaCount: 1
+    # -- The number of apps replicas to run. Must be >= 2 when
+    # podDisruptionBudget is enabled, otherwise node drains will be blocked.
+    replicaCount: 2
     # -- The log level for the apps service.
     logLevel: info
     # -- Whether or not to log HTTP requests to the apps service.
@@ -264,13 +271,16 @@ services:
     resources: {}
     # -- The amount of time to wait between requesting a shutdown and killing the
     # container. This is used to give the apps service time to finish processing
-    # any requests before shutting down. You shouldn't need to change this.
-    terminationGracePeriodSeconds: 60
+    # any requests before shutting down. With a 45s preStop sleep, 90s leaves
+    # 45s for the process to handle SIGTERM.
+    terminationGracePeriodSeconds: 90
     # -- Seconds to wait after pod is Ready before adding to endpoints.
     # Ensures pods are stable before receiving traffic.
     minReadySeconds: 10
-    # -- Seconds to sleep before SIGTERM to allow load balancer deregistration.
-    preStopDelaySeconds: 5
+    # -- Seconds to sleep before SIGTERM to allow ALB target deregistration.
+    # Must exceed ALB health check detection time (healthCheckInterval × unhealthyThreshold)
+    # to prevent 503s during rolling updates.
+    preStopDelaySeconds: 45
     # -- Extra environment variables to set for apps pods. Takes a list of
     # name=value pairs.
     extraEnv: []
@@ -448,8 +458,9 @@ services:
   worker:
     # @ignore (you shouldn't need to change this)
     port: 4003
-    # -- The number of worker replicas to run.
-    replicaCount: 1
+    # -- The number of worker replicas to run. Must be >= 2 when
+    # podDisruptionBudget is enabled, otherwise node drains will be blocked.
+    replicaCount: 2
     # -- The log level for the worker service.
     logLevel: info
     # -- Whether or not to log HTTP requests to the worker service.
@@ -460,14 +471,16 @@ services:
     resources: {}
     # -- The amount of time to wait between requesting a shutdown and killing
     # the container. This is used to give the worker service time to finish
-    # processing any requests before shutting down. You shouldn't need to change
-    # this.
-    terminationGracePeriodSeconds: 60
+    # processing any requests before shutting down. With a 45s preStop sleep,
+    # 90s leaves 45s for the process to handle SIGTERM.
+    terminationGracePeriodSeconds: 90
     # -- Seconds to wait after pod is Ready before adding to endpoints.
     # Ensures pods are stable before receiving traffic.
     minReadySeconds: 10
-    # -- Seconds to sleep before SIGTERM to allow load balancer deregistration.
-    preStopDelaySeconds: 10
+    # -- Seconds to sleep before SIGTERM to allow ALB target deregistration.
+    # Must exceed ALB health check detection time (healthCheckInterval × unhealthyThreshold)
+    # to prevent 503s during rolling updates.
+    preStopDelaySeconds: 45
     # -- Extra environment variables to set for worker pods. Takes a list of
     # name=value pairs.
     extraEnv: []
